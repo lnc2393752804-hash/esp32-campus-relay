@@ -83,7 +83,7 @@
 ### 2. 获取代码并填写配置
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/esp32-campus-relay.git
+git clone https://github.com/lnc2393752804-hash/esp32-campus-relay.git
 cd esp32-campus-relay/firmware
 cp src/portal_config.example.h src/portal_config.h
 ```
