@@ -14,6 +14,8 @@ firmware/src/portal_config.h
 sdkconfig
 sdkconfig.h
 sdkconfig.old
+sdkconfig.*
+!sdkconfig.defaults
 
 # tinkerforge / esp-idf 中间文件
 build/
