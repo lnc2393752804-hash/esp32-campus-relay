@@ -1,0 +1,13 @@
+# 默认自动检测文本文件并统一为 LF 提交，避免跨平台 CRLF 差异
+* text=auto
+
+# 分区表与配置文件必须是 LF，且无 BOM（PlatformIO 解析器对格式敏感）
+firmware/partitions.csv text eol=lf
+*.ini text eol=lf
+*.defaults text eol=lf
+*.md text eol=lf
+
+# 源文件统一 LF
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
