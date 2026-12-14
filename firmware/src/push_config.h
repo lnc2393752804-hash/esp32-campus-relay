@@ -25,6 +25,12 @@ void init();
 std::string get_sendkey();
 void set_sendkey(const std::string &key);
 
+/* Bark(iOS) 推送：服务端地址（留空=官方 api.day.app）与设备 key */
+std::string get_bark_server();
+void set_bark_server(const std::string &url);
+std::string get_bark_key();
+void set_bark_key(const std::string &key);
+
 /* 推送开关与是否附带金句 */
 bool get_push_enabled();
 void set_push_enabled(bool on);

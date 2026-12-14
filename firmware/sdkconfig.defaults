@@ -3,6 +3,19 @@ CONFIG_LWIP_IP_FORWARD=y
 CONFIG_LWIP_IPV4_NAPT=y
 CONFIG_LWIP_DHCPS=y
 
+# ---- 吞吐调优（两跳中继，关省电由 main.cpp 的 esp_wifi_set_ps 完成）----
+# 仅保留 Wi-Fi 链路层优化：AMPDU 聚合窗口 6→12（官方推荐 9~12），
+# 静态 RX buffer 10→12（官方建议 >= RX_BA_WIN）。
+# 这两项不增加 FreeRTOS 任务栈，实测安全。
+CONFIG_ESP_WIFI_RX_BA_WIN=12
+CONFIG_ESP_WIFI_TX_BA_WIN=12
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=12
+
+# 注意：曾尝试把 TCPIP_RECVMBOX_SIZE 提到 64、TCP 窗口提到 32768，
+# 但未同步增大 tcpip 任务栈，导致 tcpip_thread 栈溢出写坏堆，
+# 现场表现为反复 Guru Meditation (StoreProhibited) 重启。已回退。
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
+
 # Portal 登录页使用自签证书
 CONFIG_ESP_TLS_INSECURE=y
 CONFIG_ESP_TLS_SKIP_SERVER_CERT_VERIFY=y

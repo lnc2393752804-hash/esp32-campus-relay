@@ -39,6 +39,10 @@ static const char *const CFG_CAMPUS_ACCOUNTS[CFG_ACCOUNT_COUNT] = {
 #define CFG_MAX_REDIRECTS       6
 #define CFG_RELOGIN_INTERVAL_MS 60000
 #define CFG_WIFI_RETRY_MS       5000
+/* Portal 明确认证失败连续这么多次才重连 Wi-Fi，避免单次 DNS 抖动断网 */
+#define CFG_AUTH_FAIL_THRESHOLD 3
+/* 上游 DHCP 未下发有效 DNS 时的兜底，Portal 探测和手机侧都依赖它 */
+#define CFG_DNS_FALLBACK        "114.114.114.114"
 
 /* ---------------- 每日推送 ---------------- */
 /* 注意：SendKey 不写在这里，运行时通过 Web 页 http://192.168.4.1/ 填入并存 NVS */

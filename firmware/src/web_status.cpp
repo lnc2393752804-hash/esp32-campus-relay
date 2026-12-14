@@ -1,5 +1,5 @@
 /*
- * 本地 Web 状态+配置页：手机连 SoftAP 后访问 http://192.168.4.1/
+ * 本地 Web 状态+配置页：手机连热点后访问 http://192.168.4.1/
  * 单一 httpd 实例（80 端口），一页显示：中继/LED 状态 + 每日推送配置 + 立即重连。
  * 只监听 AP 侧（Host 白名单）。
  */
@@ -23,6 +23,7 @@
 #include "led_status.h"
 #include "web_config.h"
 #include "push_config.h"
+#include "netmon.h"
 
 static const char *TAG = "web_status";
 
@@ -50,8 +51,46 @@ static const char *HTML_HEAD =
     "box-sizing:border-box}input[type=text],input[type=number]{width:100%}"
     "button{background:#0a84ff;color:#fff;border:none;border-radius:6px;"
     "font-size:15px;padding:10px;width:100%;margin-top:6px}"
-    ".tip{font-size:12px;color:#666}</style></head><body>"
+    ".tip{font-size:12px;color:#666}"
+    ".rate{font-size:22px;font-weight:bold;margin:2px 0}"
+    ".down{color:#0a84ff}.up{color:#e85d04}"
+    "canvas{width:100%;height:180px;display:block;margin-top:8px}"
+    ".legend{font-size:12px;color:#666;margin-top:4px}"
+    "</style></head><body>"
     "<h1>校园网中继</h1>";
+
+/* 网速折线图卡片：canvas + 原生 JS 定时拉取 /api/speed（不引 CDN，离线可用） */
+static const char *HTML_SPEED =
+    "<card><h3>实时网速</h3>"
+    "<div class='rate down' id='rDown'>▼ -- KB/s</div>"
+    "<div class='rate up' id='rUp'>▲ -- KB/s</div>"
+    "<canvas id='chart' width='680' height='360'></canvas>"
+    "<div class='legend'><span class='down'>■ 下行(下载)</span> &nbsp; "
+    "<span class='up'>■ 上行(上传)</span> &nbsp; 最近 60 秒</div>"
+    "<div class='tip'>每 2 秒自动刷新，无需手动操作</div></card>"
+    "<script>"
+    "function fmt(b){\"use strict\";if(b>=1048576)return(b/1048576).toFixed(2)+\" MB/s\";"
+    "if(b>=1024)return(b/1024).toFixed(1)+\" KB/s\";return b+\" B/s\";}"
+    "function draw(d,rx,tx){var c=document.getElementById('chart'),x=c.getContext('2d');"
+    "var W=c.width,H=c.height,pad=28;x.clearRect(0,0,W,H);"
+    "var n=rx.length;if(!n){x.fillStyle='#999';x.font='20px sans-serif';"
+    "x.fillText('采集中...',W/2-50,H/2);return;}"
+    "var mx=1;for(var i=0;i<n;i++){if(rx[i]>mx)mx=rx[i];if(tx[i]>mx)mx=tx[i];}"
+    "mx=mx*1.15;x.strokeStyle='#ddd';x.lineWidth=1;"
+    "for(var g=0;g<=4;g++){var y=pad+(H-2*pad)*g/4;x.beginPath();x.moveTo(pad,y);"
+    "x.lineTo(W-pad,y);x.stroke();}"
+    "function line(arr,color){x.strokeStyle=color;x.lineWidth=3;x.beginPath();"
+    "for(var i=0;i<n;i++){var px=pad+(W-2*pad)*(n==1?0:i/(n-1));"
+    "var py=H-pad-(H-2*pad)*(arr[i]/mx);if(i==0)x.moveTo(px,py);else x.lineTo(px,py);}"
+    "x.stroke();}line(tx,'#e85d04');line(rx,'#0a84ff');"
+    "x.fillStyle='#999';x.font='16px sans-serif';x.fillText(fmt(mx),2,pad+4);"
+    "x.fillText('0',2,H-pad);}"
+    "function poll(){fetch('/api/speed').then(function(r){return r.json();}).then(function(d){"
+    "document.getElementById('rDown').textContent='▼ '+fmt(d.rx);"
+    "document.getElementById('rUp').textContent='▲ '+fmt(d.tx);"
+    "draw(d,d.rxh,d.txh);}).catch(function(e){});}"
+    "poll();setInterval(poll,2000);"
+    "</script>";
 
 static const char *HTML_TAIL =
     "<card><form action='/reconnect' method='post'>"
@@ -105,7 +144,7 @@ static esp_err_t handle_root(httpd_req_t *req)
     }
 
     std::string page = HTML_HEAD;
-    char buf[768] = {0};
+    char buf[2048] = {0};
 
     /* ===== 区块 1：运行状态 ===== */
     LedState led = led_status_get();
@@ -141,8 +180,13 @@ static esp_err_t handle_root(httpd_req_t *req)
              (int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     page += buf;
 
+    /* ===== 区块 1.5：实时网速折线图 ===== */
+    page += HTML_SPEED;
+
     /* ===== 区块 2：每日推送配置 ===== */
     std::string key = html_escape(push_config::get_sendkey());
+    std::string bark_url = html_escape(push_config::get_bark_server());
+    std::string bark_key = html_escape(push_config::get_bark_key());
     const char *en  = push_config::get_push_enabled() ? "checked" : "";
     const char *tip = push_config::get_include_tip()   ? "checked" : "";
 
@@ -153,6 +197,15 @@ static esp_err_t handle_root(httpd_req_t *req)
              "<input type='text' name='key' value='%s'>"
              "<div class='tip'>在 sct.ftqq.com 微信扫码获取，填这里不用烧录</div>"
              "<button type='submit'>保存 SendKey</button></form></card>"
+             "<card><h3>Bark 推送到 iPhone</h3>"
+             "<form action='/savebark' method='post'>"
+             "<label>设备 Key</label>"
+             "<input type='text' name='key' value='%s' placeholder='Bark App 里复制的 key'>"
+             "<label>服务端地址（自建可改，留空用官方）</label>"
+             "<input type='text' name='server' value='%s' placeholder='https://api.day.app'>"
+             "<div class='tip'>App Store 装 Bark → 打开 App 复制推送 URL 里的 key → 填上面保存。"
+             "每日速览和中继断网/恢复都会进 iPhone 通知栏</div>"
+             "<button type='submit'>保存 Bark 配置</button></form></card>"
              "<card><h3>推送选项</h3>"
              "<form action='/saveopts' method='post'>"
              "<label><input type='checkbox' name='enabled' %s> 启用每日推送</label>"
@@ -160,7 +213,7 @@ static esp_err_t handle_root(httpd_req_t *req)
              "<button type='submit'>保存选项</button></form></card>"
              "<card><h3>纪念日 / 生日</h3><table>"
              "<tr><th>名称</th><th>月</th><th>日</th><th>农历</th><th></th></tr>",
-             key.c_str(), en, tip);
+             key.c_str(), bark_key.c_str(), bark_url.c_str(), en, tip);
     page += buf;
 
     int count = push_config::get_occasion_count();
@@ -194,6 +247,46 @@ static esp_err_t handle_root(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* 网速数据：当前速率 + 最近 60 秒历史（JSON） */
+static esp_err_t handle_speed(httpd_req_t *req)
+{
+    if (!web_status_host_allowed(req)) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
+        return ESP_OK;
+    }
+
+    uint32_t rxh[NETMON_HISTORY], txh[NETMON_HISTORY];
+    size_t n = netmon::history(rxh, txh, NETMON_HISTORY);
+
+    /* JSON 在堆上生成，避免占用 httpd 的 8KB 栈 */
+    std::string json = "{\"rx\":" + std::to_string(netmon::rx_rate()) +
+                       ",\"tx\":" + std::to_string(netmon::tx_rate()) +
+                       ",\"rxh\":[";
+    char buf[48];
+    for (size_t i = 0; i < n; i++) {
+        snprintf(buf, sizeof(buf), "%s%u", i ? "," : "", (unsigned)rxh[i]);
+        json += buf;
+    }
+    json += "],\"txh\":[";
+    for (size_t i = 0; i < n; i++) {
+        snprintf(buf, sizeof(buf), "%s%u", i ? "," : "", (unsigned)txh[i]);
+        json += buf;
+    }
+    json += "]}";
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json.c_str(), json.size());
+    return ESP_OK;
+}
+
+/* 浏览器打开页面会自动请求 /favicon.ico，给个空响应避免 404 噪音干扰排查 */
+static esp_err_t handle_favicon(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_send(req, NULL, 0);
+    return ESP_OK;
+}
+
 static esp_err_t handle_reconnect(httpd_req_t *req)
 {
     if (!web_status_host_allowed(req)) {
@@ -215,8 +308,8 @@ void web_status_init(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 8;  /* 实际 7 个 URI，留 1 个余量 */
-    config.stack_size = 8192;
+    config.max_uri_handlers = 12;  /* 实际 10 个 URI（含 /api/speed、/savebark、/favicon.ico） */
+    config.stack_size = 12288;  /* 页面用 std::string 拼接，需留足栈 */
     config.task_priority = 4;  /* 低于 relay_task 的 5 */
 
     httpd_handle_t server = NULL;
@@ -228,8 +321,12 @@ void web_status_init(void)
 
     httpd_uri_t uri_root = {"/", HTTP_GET, handle_root, NULL};
     httpd_uri_t uri_reconnect = {"/reconnect", HTTP_POST, handle_reconnect, NULL};
+    httpd_uri_t uri_speed = {"/api/speed", HTTP_GET, handle_speed, NULL};
+    httpd_uri_t uri_favicon = {"/favicon.ico", HTTP_GET, handle_favicon, NULL};
     httpd_register_uri_handler(server, &uri_root);
     httpd_register_uri_handler(server, &uri_reconnect);
+    httpd_register_uri_handler(server, &uri_speed);
+    httpd_register_uri_handler(server, &uri_favicon);
 
     /* 推送配置 handler 挂到同一个 httpd 实例 */
     esp_err_t reg = web_config::register_handlers(server);

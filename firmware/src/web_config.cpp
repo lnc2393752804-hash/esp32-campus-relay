@@ -76,6 +76,32 @@ static esp_err_t handle_savekey(httpd_req_t *req) {
     return ESP_OK;
 }
 
+static esp_err_t handle_savebark(httpd_req_t *req) {
+    if (!allowed(req)) return ESP_OK;
+    char body[1024] = {0};
+    int len = httpd_req_recv(req, body, sizeof(body) - 1);
+    if (len <= 0) { httpd_resp_send_500(req); return ESP_FAIL; }
+    body[len] = 0;
+    std::string b(body);
+
+    auto find_val = [&](const char *key) -> std::string {
+        size_t p = b.find(std::string(key) + "=");
+        if (p == std::string::npos) return "";
+        size_t end = b.find('&', p);
+        return url_decode(b.substr(p + strlen(key) + 1,
+                          end == std::string::npos ? std::string::npos : end - p - strlen(key) - 1));
+    };
+
+    push_config::set_bark_server(find_val("server"));
+    push_config::set_bark_key(find_val("key"));
+    ESP_LOGI(TAG, "Bark 配置已更新");
+
+    httpd_resp_set_status(req, "303 SEE OTHER");
+    httpd_resp_set_hdr(req, "Location", "/");
+    httpd_resp_send(req, nullptr, 0);
+    return ESP_OK;
+}
+
 static esp_err_t handle_saveopts(httpd_req_t *req) {
     if (!allowed(req)) return ESP_OK;
     char body[256] = {0};
@@ -151,12 +177,13 @@ esp_err_t register_handlers(httpd_handle_t server)
     if (!server) return ESP_ERR_INVALID_ARG;
 
     httpd_uri_t uri_savekey  = {"/savekey",  HTTP_POST, handle_savekey,  nullptr};
+    httpd_uri_t uri_savebark = {"/savebark", HTTP_POST, handle_savebark, nullptr};
     httpd_uri_t uri_saveopts = {"/saveopts", HTTP_POST, handle_saveopts, nullptr};
     httpd_uri_t uri_add      = {"/add",      HTTP_POST, handle_add,      nullptr};
     httpd_uri_t uri_del      = {"/del",      HTTP_GET,  handle_del,      nullptr};
     httpd_uri_t uri_test     = {"/test",     HTTP_POST, handle_test,     nullptr};
 
-    httpd_uri_t *uris[] = {&uri_savekey, &uri_saveopts, &uri_add, &uri_del, &uri_test};
+    httpd_uri_t *uris[] = {&uri_savekey, &uri_savebark, &uri_saveopts, &uri_add, &uri_del, &uri_test};
     for (auto u : uris) {
         esp_err_t err = httpd_register_uri_handler(server, u);
         if (err != ESP_OK) {

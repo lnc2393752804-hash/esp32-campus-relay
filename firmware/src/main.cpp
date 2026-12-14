@@ -34,6 +34,7 @@
 #include "web_status.h"
 #include "led_status.h"
 #include "daily_push.h"
+#include "netmon.h"
 
 static const char *TAG = "campus_relay";
 
@@ -334,11 +335,28 @@ static bool is_redirect(int code)
 
 /* --------------------------- Portal 登录 --------------------------- */
 
-static bool probe_online(void)
+/*
+ * 探测结果必须区分三态。旧实现只判断 code == 204，把 DNS 解析失败
+ * (code <= 0) 也当成“Portal 会话失效”，进而触发重新认证和 Wi-Fi 断开。
+ */
+enum class ProbeResult {
+    ONLINE,         /* 204：已认证 */
+    NEED_LOGIN,     /* 3xx：被重定向到 Portal，会话确实过期 */
+    NETWORK_ERROR   /* <=0 或其它：DNS/链路故障，与 Portal 会话无关 */
+};
+
+static ProbeResult classify_probe(int code)
+{
+    if (code == 204) return ProbeResult::ONLINE;
+    if (is_redirect(code)) return ProbeResult::NEED_LOGIN;
+    return ProbeResult::NETWORK_ERROR;
+}
+
+static ProbeResult probe_online(void)
 {
     int code = http_request(CFG_PROBE_URL, HTTP_METHOD_GET, NULL,
                             s_body, sizeof(s_body), NULL);
-    return code == 204;
+    return classify_probe(code);
 }
 
 static bool fetch_login_page(char *url, size_t url_len,
@@ -471,11 +489,16 @@ static bool portal_login_once(const char *user, const char *pwd)
         return false;
     }
 
-    if (!probe_online()) {
-        ESP_LOGW(TAG, "[Portal] 登录后探测未通过，可能认证失败");
-        return false;
+    ProbeResult post_probe = probe_online();
+    if (post_probe == ProbeResult::ONLINE) return true;
+    if (post_probe == ProbeResult::NETWORK_ERROR) {
+        /* 登录 POST 成功但探测不到 204：优先怀疑 DNS/链路，不要误判账号失败 */
+        ESP_LOGW(TAG, "[Portal] 登录后探测遇到网络/DNS 故障，不判定为认证失败");
+        s_network_down = true;
+    } else {
+        ESP_LOGW(TAG, "[Portal] 登录后仍被重定向，认证未生效");
     }
-    return true;
+    return false;
 }
 
 /* 逐个尝试配置里的账号，谁先认证成功就记住谁 */
@@ -497,14 +520,23 @@ static void apply_upstream_network(void)
 {
     /* 让 AP 下的客户端使用上游 DNS，而不是停在 192.168.4.1 */
     esp_netif_dns_info_t dns;
-    if (esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK) {
-        uint8_t offer_dns = 0x02; /* DHCPS_OFFER_DNS */
-        esp_netif_dhcps_stop(s_ap_netif);
-        esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET,
-                               ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
-        esp_netif_set_dns_info(s_ap_netif, ESP_NETIF_DNS_MAIN, &dns);
-        esp_netif_dhcps_start(s_ap_netif);
+    esp_err_t dns_err = esp_netif_get_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &dns);
+    if (dns_err != ESP_OK || dns.ip.type != IPADDR_TYPE_V4 ||
+        dns.ip.u_addr.ip4.addr == 0) {
+        /* 上游没下发有效 DNS：回退公共 DNS，否则探测和手机解析都会失败 */
+        ESP_LOGW(TAG, "上游 DNS 无效(%s)，回退到 %s",
+                 esp_err_to_name(dns_err), CFG_DNS_FALLBACK);
+        dns.ip.type = IPADDR_TYPE_V4;
+        dns.ip.u_addr.ip4.addr = inet_addr(CFG_DNS_FALLBACK);
+        esp_netif_set_dns_info(s_sta_netif, ESP_NETIF_DNS_MAIN, &dns);
     }
+
+    uint8_t offer_dns = 0x02; /* DHCPS_OFFER_DNS */
+    esp_netif_dhcps_stop(s_ap_netif);
+    esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET,
+                           ESP_NETIF_DOMAIN_NAME_SERVER, &offer_dns, sizeof(offer_dns));
+    esp_netif_set_dns_info(s_ap_netif, ESP_NETIF_DNS_MAIN, &dns);
+    esp_netif_dhcps_start(s_ap_netif);
 
     /* 默认出口走 STA，AP 侧开 NAPT（参考官方 softap_sta 示例） */
     esp_netif_set_default_netif(s_sta_netif);
@@ -564,6 +596,8 @@ static void wifi_init(void)
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
+    /* 中继场景常听：关闭 Modem 省电，避免 DTIM 唤醒带来的延迟与抖动 */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
     wifi_config_t sta_cfg = {};
     strncpy((char *)sta_cfg.sta.ssid, CFG_STA_SSID, sizeof(sta_cfg.sta.ssid) - 1);
@@ -589,6 +623,7 @@ static void wifi_init(void)
 static void relay_task(void *arg)
 {
     TickType_t next_wifi_retry = 0;
+    int auth_fail_count = 0;
 
     while (1) {
         EventBits_t bits = xEventGroupGetBits(s_wifi_events);
@@ -607,28 +642,54 @@ static void relay_task(void *arg)
         if (bits & NEED_LOGIN_BIT) {
             ESP_LOGI(TAG, "开始 Portal 认证...");
             if (portal_authenticate()) {
+                auth_fail_count = 0;
                 xEventGroupClearBits(s_wifi_events, NEED_LOGIN_BIT);
                 led_status_set(LedState::NORMAL);
                 ESP_LOGI(TAG, "[OK] 校园网已认证，手机可以上网");
                 vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
-            } else {
-                /* 不再原地循环重试：任何认证/网络失败都直接断开重连，刷新 DHCP/DNS */
-                ESP_LOGW(TAG, "认证失败，立即重连校园网 Wi-Fi（不做循环重试）");
+                continue;
+            }
+
+            /*
+             * DNS/链路故障不是账号问题：断 Wi-Fi 只会让手机跟着断网，
+             * 且重连后 DNS 仍可能失败，形成约每 14 秒一次的断连死循环。
+             */
+            if (s_network_down) {
+                ESP_LOGW(TAG, "网络/DNS 不可达，保持 Wi-Fi 连接，等待下个探测周期");
+                vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
+                continue;
+            }
+
+            /* 明确的 Portal 侧失败：连续多次才重连，避免单次抖动断网 */
+            if (++auth_fail_count >= CFG_AUTH_FAIL_THRESHOLD) {
+                auth_fail_count = 0;
+                ESP_LOGW(TAG, "Portal 认证连续失败 %d 次，重连校园网刷新会话",
+                         CFG_AUTH_FAIL_THRESHOLD);
                 led_status_set(LedState::ERROR);
                 esp_wifi_disconnect();
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 esp_wifi_connect();
                 vTaskDelay(pdMS_TO_TICKS(CFG_WIFI_RETRY_MS));
+            } else {
+                ESP_LOGW(TAG, "Portal 认证失败(%d/%d)，暂不断网，稍后重试",
+                         auth_fail_count, CFG_AUTH_FAIL_THRESHOLD);
+                vTaskDelay(pdMS_TO_TICKS(CFG_WIFI_RETRY_MS));
             }
             continue;
         }
 
-        /* 已认证状态下定期探测，Portal 会话过期就重新登录 */
+        /* 已认证状态下定期探测：只有明确 3xx 重定向才算 Portal 会话过期 */
         vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
-        if (!probe_online()) {
-            ESP_LOGW(TAG, "检测到 Portal 会话失效，重新认证");
+        ProbeResult pr = probe_online();
+        if (pr == ProbeResult::NEED_LOGIN) {
+            ESP_LOGW(TAG, "检测到 Portal 会话失效(HTTP 重定向)，重新认证");
+            auth_fail_count = 0;
             xEventGroupSetBits(s_wifi_events, NEED_LOGIN_BIT);
             led_status_set(LedState::RECONNECTING);
+        } else if (pr == ProbeResult::NETWORK_ERROR) {
+            /* 刻意不置 NEED_LOGIN_BIT、不改 LED：手机侧不应感知为断网 */
+            ESP_LOGW(TAG, "网络探测失败(非 Portal 重定向)，保持连接并下周期重试");
+            xEventGroupClearBits(s_wifi_events, NEED_LOGIN_BIT);
         }
     }
 }
@@ -639,6 +700,7 @@ extern "C" void app_main(void)
     wifi_init();
     led_status_init();
     web_status_init();
+    netmon::init();   /* 网速采集：依赖 STA netif，须在 wifi_init() 之后 */
     /* 每日推送：NVS + SNTP + push_task（优先级 4，低于 relay 的 5） */
     daily_push::init();
     /* Portal 登录里有多个 1KB 级 URL/页面缓冲，栈必须留足，否则溢出重启 */

@@ -17,9 +17,11 @@
 #include "portal_config.h"
 #include "push_config.h"
 #include "lunar.h"
+#include "bark_push.h"
 
 /* main.cpp 里的 WiFi 事件组（非 static）：Portal 未认证时外网不可用，跳过自动推送 */
 extern EventGroupHandle_t s_wifi_events;
+#define STA_IP_BIT      BIT0
 #define NEED_LOGIN_BIT  BIT1
 
 static const char *TAG = "daily_push";
@@ -427,10 +429,23 @@ static std::string build_occasion_section(int year, int mon, int day) {
 
 /* ---------------- 推送执行 ---------------- */
 
+/* 表单 URL 编码（+ 代替空格，保留 URL 安全字符） */
+static std::string url_encode(const std::string &s) {
+    std::string out;
+    const char *hex = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if (c == ' ') out += '+';
+        else if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+        else { out += '%'; out += hex[c >> 4]; out += hex[c & 0xf]; }
+    }
+    return out;
+}
+
 static void do_push(bool manual) {
     std::string sendkey = push_config::get_sendkey();
-    if (sendkey.empty()) {
-        ESP_LOGW(TAG, "未配置 SendKey，跳过推送");
+    std::string bark_key = push_config::get_bark_key();
+    if (sendkey.empty() && bark_key.empty()) {
+        ESP_LOGW(TAG, "未配置 SendKey 或 Bark Key，跳过推送");
         return;
     }
 
@@ -445,9 +460,9 @@ static void do_push(bool manual) {
             ESP_LOGW(TAG, "自动推送中止，下次 tick 会重试");
             return;
         }
-        /* 手动测试：新闻拉取失败也要发出一条，验证 Server酱 链路 */
+        /* 手动测试：新闻拉取失败也要发出一条，验证推送链路 */
         ESP_LOGW(TAG, "手动测试降级：发送不带新闻的测试消息");
-        news_md = "## ESP32 推送测试\n\nSendKey 有效，Server酱 链路正常。\n"
+        news_md = "## ESP32 推送测试\n\n推送链路正常，Bark 已送达 iPhone 通知栏。\n"
                   "但新闻 API 拉取失败，请查看串口日志或检查网络。\n";
     }
 
@@ -463,27 +478,84 @@ static void do_push(bool manual) {
         snprintf(title, sizeof(title), "昨日速览 · %02d-%02d", mon, day);
     }
 
-    /* URL 编码表单 */
-    auto url_encode = [](const std::string &s) {
-        std::string out;
-        const char *hex = "0123456789ABCDEF";
-        for (unsigned char c : s) {
-            if (c == ' ' ) out += '+';
-            else if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
-            else { out += '%'; out += hex[c >> 4]; out += hex[c & 0xf]; }
+    bool any_ok = false;
+
+    /* 渠道 1：Server酱 -> 微信 */
+    if (!sendkey.empty()) {
+        std::string form = "title=" + url_encode(title) + "&desp=" + url_encode(desp);
+        std::string url = "https://sctapi.ftqq.com/" + sendkey + ".send";
+        ESP_LOGI(TAG, "推送到微信: %s", title);
+        if (http_post_form(url, form, 15000)) {
+            ESP_LOGI(TAG, "Server酱推送成功");
+            any_ok = true;
+        } else {
+            ESP_LOGW(TAG, "Server酱推送失败");
         }
-        return out;
-    };
+    }
 
-    std::string form = "title=" + url_encode(title) + "&desp=" + url_encode(desp);
-    std::string url = "https://sctapi.ftqq.com/" + sendkey + ".send";
+    /* 渠道 2：Bark -> iPhone 通知栏（正文去掉 Markdown 标记，更适合通知栏） */
+    if (!bark_key.empty()) {
+        std::string body = bark::plain_text(desp);
+        ESP_LOGI(TAG, "推送到 Bark: %s", title);
+        if (bark::send(push_config::get_bark_server(), bark_key, title, body, "每日速览")) {
+            ESP_LOGI(TAG, "Bark 推送成功");
+            any_ok = true;
+        } else {
+            ESP_LOGW(TAG, "Bark 推送失败");
+        }
+    }
 
-    ESP_LOGI(TAG, "推送到微信: %s", title);
-    if (http_post_form(url, form, 15000)) {
-        ESP_LOGI(TAG, "推送成功");
+    if (any_ok) {
         if (!manual) push_config::set_last_push_date(date_int(year, mon, day));
     } else {
-        ESP_LOGW(TAG, "推送失败，下次 tick 会重试");
+        ESP_LOGW(TAG, "所有推送渠道均失败，下次 tick 会重试");
+    }
+}
+
+/* ---------------- 网络异常/恢复告警 ----------------
+ * 只走 Bark（iPhone 系统通知），避免微信被刷屏。
+ * 开机 3 分钟宽限期 + 异常需持续 60 秒才上报，避免开机认证和瞬间抖动误报。
+ * 断网瞬间外网不通发不出去，所以异常告警是 best-effort；重点在恢复通知。 */
+static bool s_alert_ready = false;
+static bool s_abnormal_prev = false;
+static uint32_t s_abnormal_start_ms = 0;
+static uint32_t s_last_alert_ms = 0;
+static const uint32_t ALERT_COOLDOWN_MS = 300000;  /* 两次告警至少间隔 5 分钟 */
+
+static void alert_send(const std::string &key, const char *title, const char *body) {
+    uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (s_last_alert_ms && (now - s_last_alert_ms) < ALERT_COOLDOWN_MS) return;
+    if (bark::send(push_config::get_bark_server(), key, title, body, "中继告警")) {
+        s_last_alert_ms = now;
+    }
+}
+
+static void check_network_alert() {
+    std::string bark_key = push_config::get_bark_key();
+    if (bark_key.empty()) return;  /* 没配 Bark 就不做告警 */
+
+    uint32_t uptime_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    if (!s_alert_ready) {
+        if (uptime_ms < 180000) return;
+        s_alert_ready = true;
+    }
+
+    EventBits_t bits = s_wifi_events ? xEventGroupGetBits(s_wifi_events) : 0;
+    bool abnormal = !(bits & STA_IP_BIT) || (bits & NEED_LOGIN_BIT);
+
+    if (abnormal && !s_abnormal_prev) {
+        s_abnormal_prev = true;
+        s_abnormal_start_ms = uptime_ms;
+        /* best-effort：此时可能已无外网，发不出去也正常 */
+        alert_send(bark_key, "校园网中继异常", "校园网连接中断或需要重新认证，正在自动恢复。");
+    } else if (!abnormal && s_abnormal_prev) {
+        s_abnormal_prev = false;
+        uint32_t dur = (uptime_ms - s_abnormal_start_ms) / 1000;
+        if (dur >= 60) {
+            char b[128];
+            snprintf(b, sizeof(b), "网络中断约 %u 秒，现已恢复，手机可正常上网。", (unsigned)dur);
+            alert_send(bark_key, "校园网中继已恢复", b);
+        }
     }
 }
 
@@ -494,6 +566,8 @@ static void push_task(void *arg) {
     vTaskDelay(pdMS_TO_TICKS(3000));
 
     while (1) {
+        check_network_alert();
+
         bool want = false;
         bool manual = false;
 

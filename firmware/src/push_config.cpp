@@ -14,6 +14,8 @@ static const char *NVS_NS = "daily_push";
 
 /* 纪念日以紧凑文本存 NVS，每行: name|month|day|lunar(0/1) */
 static const char *KEY_SENDKEY = "sendkey";
+static const char *KEY_BARK_SERVER = "barksrv";
+static const char *KEY_BARK_KEY = "barkkey";
 static const char *KEY_OCCASIONS = "occasions";
 static const char *KEY_ENABLED = "enabled";
 static const char *KEY_TIP = "tip";
@@ -53,6 +55,29 @@ void set_sendkey(const std::string &key) {
     nvs_commit(h);
     nvs_close(h);
 }
+
+static std::string get_str(const char *key) {
+    nvs_handle_t h;
+    if (!open_rw(h)) return "";
+    char buf[256] = {0};
+    size_t len = sizeof(buf);
+    esp_err_t err = nvs_get_str(h, key, buf, &len);
+    nvs_close(h);
+    return (err == ESP_OK) ? std::string(buf) : std::string("");
+}
+
+static void set_str(const char *key, const std::string &val) {
+    nvs_handle_t h;
+    if (!open_rw(h)) return;
+    nvs_set_str(h, key, val.c_str());
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+std::string get_bark_server() { return get_str(KEY_BARK_SERVER); }
+void set_bark_server(const std::string &url) { set_str(KEY_BARK_SERVER, url); }
+std::string get_bark_key() { return get_str(KEY_BARK_KEY); }
+void set_bark_key(const std::string &key) { set_str(KEY_BARK_KEY, key); }
 
 bool get_push_enabled() {
     nvs_handle_t h;
