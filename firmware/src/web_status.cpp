@@ -1,6 +1,6 @@
 /*
- * 本地 Web 状态+配置页：手机连热点后访问 http://192.168.4.1/
- * 单一 httpd 实例（80 端口），一页显示：中继/LED 状态 + 每日推送配置 + 立即重连。
+ * 本地 Web 状态页：手机连 CTV 后访问 http://192.168.4.1/
+ * 单一 httpd 实例（80 端口），一页显示：中继/LED 状态 + 实时网速 + 立即重连。
  * 只监听 AP 侧（Host 白名单）。
  */
 #include "web_status.h"
@@ -21,8 +21,6 @@
 
 #include "portal_config.h"
 #include "led_status.h"
-#include "web_config.h"
-#include "push_config.h"
 #include "netmon.h"
 
 static const char *TAG = "web_status";
@@ -38,7 +36,7 @@ extern esp_netif_t *s_ap_netif;
 static const char *HTML_HEAD =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>校园网中继 · 每日推送</title>"
+    "<title>CTV 校园网中继</title>"
     "<style>body{font-family:system-ui,sans-serif;background:#f5f5f5;margin:0;"
     "padding:16px;color:#222}card{display:block;background:#fff;border-radius:12px;"
     "padding:16px;margin-bottom:14px;box-shadow:0 1px 3px #ccc}"
@@ -57,7 +55,7 @@ static const char *HTML_HEAD =
     "canvas{width:100%;height:180px;display:block;margin-top:8px}"
     ".legend{font-size:12px;color:#666;margin-top:4px}"
     "</style></head><body>"
-    "<h1>校园网中继</h1>";
+    "<h1>CTV 校园网中继</h1>";
 
 /* 网速折线图卡片：canvas + 原生 JS 定时拉取 /api/speed（不引 CDN，离线可用） */
 static const char *HTML_SPEED =
@@ -110,21 +108,6 @@ bool web_status_host_allowed(httpd_req_t *req)
         return next == '\0' || next == ':';
     }
     return false;
-}
-
-static std::string html_escape(const std::string &s)
-{
-    std::string out;
-    for (char c : s) {
-        switch (c) {
-            case '&': out += "&amp;";  break;
-            case '<': out += "&lt;";   break;
-            case '>': out += "&gt;";   break;
-            case '"': out += "&quot;"; break;
-            default:  out += c;
-        }
-    }
-    return out;
 }
 
 static const char *state_text(LedState s)
@@ -182,62 +165,6 @@ static esp_err_t handle_root(httpd_req_t *req)
 
     /* ===== 区块 1.5：实时网速折线图 ===== */
     page += HTML_SPEED;
-
-    /* ===== 区块 2：每日推送配置 ===== */
-    std::string key = html_escape(push_config::get_sendkey());
-    std::string bark_url = html_escape(push_config::get_bark_server());
-    std::string bark_key = html_escape(push_config::get_bark_key());
-    const char *en  = push_config::get_push_enabled() ? "checked" : "";
-    const char *tip = push_config::get_include_tip()   ? "checked" : "";
-
-    snprintf(buf, sizeof(buf),
-             "<card><h3>Server酱 SendKey</h3>"
-             "<form action='/savekey' method='post'>"
-             "<label>SendKey（SCT 开头）</label>"
-             "<input type='text' name='key' value='%s'>"
-             "<div class='tip'>在 sct.ftqq.com 微信扫码获取，填这里不用烧录</div>"
-             "<button type='submit'>保存 SendKey</button></form></card>"
-             "<card><h3>Bark 推送到 iPhone</h3>"
-             "<form action='/savebark' method='post'>"
-             "<label>设备 Key</label>"
-             "<input type='text' name='key' value='%s' placeholder='Bark App 里复制的 key'>"
-             "<label>服务端地址（自建可改，留空用官方）</label>"
-             "<input type='text' name='server' value='%s' placeholder='https://api.day.app'>"
-             "<div class='tip'>App Store 装 Bark → 打开 App 复制推送 URL 里的 key → 填上面保存。"
-             "每日速览和中继断网/恢复都会进 iPhone 通知栏</div>"
-             "<button type='submit'>保存 Bark 配置</button></form></card>"
-             "<card><h3>推送选项</h3>"
-             "<form action='/saveopts' method='post'>"
-             "<label><input type='checkbox' name='enabled' %s> 启用每日推送</label>"
-             "<label><input type='checkbox' name='tip' %s> 附带每日金句</label>"
-             "<button type='submit'>保存选项</button></form></card>"
-             "<card><h3>纪念日 / 生日</h3><table>"
-             "<tr><th>名称</th><th>月</th><th>日</th><th>农历</th><th></th></tr>",
-             key.c_str(), bark_key.c_str(), bark_url.c_str(), en, tip);
-    page += buf;
-
-    int count = push_config::get_occasion_count();
-    for (int i = 0; i < count; i++) {
-        push_config::Occasion occ;
-        if (!push_config::get_occasion(i, occ)) continue;
-        std::string safe_name = html_escape(occ.name);  /* 名称做 HTML 转义（B 板漏了） */
-        snprintf(buf, sizeof(buf),
-                 "<tr><td>%s</td><td>%d</td><td>%d</td><td>%s</td>"
-                 "<td><a class='del' href='/del?i=%d'>删除</a></td></tr>",
-                 safe_name.c_str(), occ.month, occ.day, occ.lunar ? "是" : "否", i);
-        page += buf;
-    }
-    if (count == 0) page += "<tr><td colspan='5'>暂无，请在下方添加</td></tr>";
-
-    page += "</table>"
-            "<form action='/add' method='post'>"
-            "<label>新增</label><input type='text' name='name' placeholder='如: 妈妈生日'>"
-            "<label>月</label><input type='number' name='month' min='1' max='12'>"
-            "<label>日</label><input type='number' name='day' min='1' max='31'>"
-            "<label><input type='checkbox' name='lunar'> 农历</label>"
-            "<button type='submit'>添加</button></form>"
-            "<form action='/test' method='post'>"
-            "<button type='submit'>立即测试推送一次</button></form></card>";
 
     page += HTML_TAIL;
 
@@ -308,7 +235,7 @@ void web_status_init(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
-    config.max_uri_handlers = 12;  /* 实际 10 个 URI（含 /api/speed、/savebark、/favicon.ico） */
+    config.max_uri_handlers = 6;  /* 实际 4 个 URI：/、/reconnect、/api/speed、/favicon.ico */
     config.stack_size = 12288;  /* 页面用 std::string 拼接，需留足栈 */
     config.task_priority = 4;  /* 低于 relay_task 的 5 */
 
@@ -328,11 +255,5 @@ void web_status_init(void)
     httpd_register_uri_handler(server, &uri_speed);
     httpd_register_uri_handler(server, &uri_favicon);
 
-    /* 推送配置 handler 挂到同一个 httpd 实例 */
-    esp_err_t reg = web_config::register_handlers(server);
-    if (reg != ESP_OK) {
-        ESP_LOGE(TAG, "推送配置 handler 注册失败: %s", esp_err_to_name(reg));
-    }
-
-    ESP_LOGI(TAG, "Web 状态+配置页: http://192.168.4.1/");
+    ESP_LOGI(TAG, "Web 状态页: http://192.168.4.1/");
 }

@@ -28,12 +28,12 @@
 #include "esp_wifi.h"
 #include "esp_http_client.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "lwip/inet.h"
 
 #include "portal_config.h"
 #include "web_status.h"
 #include "led_status.h"
-#include "daily_push.h"
 #include "netmon.h"
 
 static const char *TAG = "campus_relay";
@@ -46,6 +46,9 @@ EventGroupHandle_t s_wifi_events;
 esp_netif_t *s_sta_netif = NULL;
 esp_netif_t *s_ap_netif = NULL;
 static bool s_network_down = false;
+/* 最近一次 portal_login_once 是否因探测 204 直接放行（说明复用了已有会话，
+   没有真正 POST 登录）；定期重认证时据此判断是否需要再换 MAC 重试 */
+static bool s_login_skipped = false;
 
 /* HTTP 响应缓冲区放在静态区，避免大数组压爆任务栈 */
 static char s_page[16384];
@@ -400,6 +403,7 @@ static bool portal_login_once(const char *user, const char *pwd)
     ESP_LOGI(TAG, "[Portal] 探测 HTTP %d, Location=%s", code, s_location);
     if (code == 204) {
         ESP_LOGI(TAG, "[Portal] 已认证，无需登录");
+        s_login_skipped = true;
         return true;
     }
 
@@ -505,6 +509,7 @@ static bool portal_login_once(const char *user, const char *pwd)
 static bool portal_authenticate(void)
 {
     for (int i = 0; i < CFG_ACCOUNT_COUNT; i++) {
+        s_login_skipped = false;
         if (portal_login_once(CFG_CAMPUS_ACCOUNTS[i], CFG_CAMPUS_PASSWORD)) {
             ESP_LOGI(TAG, "[Portal] 账号 %s 认证成功", mask_account(CFG_CAMPUS_ACCOUNTS[i]));
             return true;
@@ -573,6 +578,64 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
     }
 }
 
+/* ------------------ STA MAC 轮换（强制开启新 Portal 会话） ------------------ */
+
+/*
+ * Portal 会话按 MAC/IP 绑定，探测返回 204 时会跳过登录；长期复用同一会话
+ * 可能遇到限速/劣化。定期换一个 STA MAC 可让旧会话失效，迫使重新完整登录。
+ * 安全约束：只改末字节（首字节 OUI 0x28 为单播，保持全局唯一前缀外观）；
+ * 避开 eFuse 基址末位（.34）和 AP 派生 MAC（.35），从 .39 起循环 8 个。
+ * AP 侧 MAC 不变，手机端无感知；重连瞬间手机会有约 10~20 秒断网。
+ */
+#define STA_ROTATE_POOL_SIZE 8
+static uint8_t s_sta_base_mac[6] = {0};
+static uint8_t s_sta_mac_seq = 0;
+
+/* 序号持久化到 NVS：重启/重烧后继续轮换，避免反复命中刚用过的旧会话 MAC */
+static void sta_load_seq(void)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+    if (nvs_open("relay", NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_get_u8(h, "mac_seq", &v) == ESP_OK) s_sta_mac_seq = v;
+        nvs_close(h);
+    }
+}
+
+static void sta_save_seq(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("relay", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "mac_seq", s_sta_mac_seq);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static esp_err_t sta_apply_next_mac(void)
+{
+    static const uint8_t tail[STA_ROTATE_POOL_SIZE] = {
+        0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40
+    };
+    uint8_t mac[6];
+    memcpy(mac, s_sta_base_mac, 6);
+    mac[5] = tail[s_sta_mac_seq % STA_ROTATE_POOL_SIZE];
+    s_sta_mac_seq++;
+    sta_save_seq();
+    esp_err_t err = esp_wifi_set_mac(WIFI_IF_STA, mac);
+    ESP_LOGI(TAG, "STA MAC -> " MACSTR " (%s)", MAC2STR(mac), esp_err_to_name(err));
+    return err;
+}
+
+static void log_upstream_link(void)
+{
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        ESP_LOGI(TAG, "上游链路 RSSI=%d dBm 信道=%u 带宽=%d BSSID=" MACSTR,
+                 ap.rssi, ap.primary, (int)ap.bandwidth, MAC2STR(ap.bssid));
+    }
+}
+
 static void wifi_init(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
@@ -599,6 +662,12 @@ static void wifi_init(void)
     /* 中继场景常听：关闭 Modem 省电，避免 DTIM 唤醒带来的延迟与抖动 */
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
+    /* 先记住 eFuse 原始 STA MAC（之后会被轮换覆盖），再启用首个新 MAC：
+       让每次烧录后首次上电也是一个干净的 Portal 会话，必须真实登录。 */
+    ESP_ERROR_CHECK(esp_read_mac(s_sta_base_mac, ESP_MAC_WIFI_STA));
+    sta_load_seq();
+    sta_apply_next_mac();
+
     wifi_config_t sta_cfg = {};
     strncpy((char *)sta_cfg.sta.ssid, CFG_STA_SSID, sizeof(sta_cfg.sta.ssid) - 1);
     strncpy((char *)sta_cfg.sta.password, CFG_STA_PASS, sizeof(sta_cfg.sta.password) - 1);
@@ -620,10 +689,30 @@ static void wifi_init(void)
     ESP_LOGI(TAG, "热点已开启: %s (密码已隐藏)", CFG_AP_SSID);
 }
 
+/* 断开 STA -> 轮换 MAC -> 重连；返回时已等断开事件完成 */
+static void cycle_sta_mac(TickType_t *next_retry_out)
+{
+    xEventGroupClearBits(s_wifi_events, NEED_LOGIN_BIT);
+    led_status_set(LedState::RECONNECTING);
+    esp_wifi_disconnect();
+    for (int i = 0; i < 30 && (xEventGroupGetBits(s_wifi_events) & STA_IP_BIT); i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    sta_apply_next_mac();
+    if (next_retry_out) *next_retry_out = xTaskGetTickCount() + pdMS_TO_TICKS(CFG_WIFI_RETRY_MS);
+    esp_wifi_connect();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+}
+
 static void relay_task(void *arg)
 {
     TickType_t next_wifi_retry = 0;
     int auth_fail_count = 0;
+    TickType_t last_auth_tick = 0;
+    bool auth_timer_valid = false;
+    /* 启动首次和定期重认证都要求拿到真正的新会话；若探测 204 复用旧会话则再换 MAC */
+    bool reauth_active = true;
+    int reauth_tries = 1;
 
     while (1) {
         EventBits_t bits = xEventGroupGetBits(s_wifi_events);
@@ -643,6 +732,21 @@ static void relay_task(void *arg)
             ESP_LOGI(TAG, "开始 Portal 认证...");
             if (portal_authenticate()) {
                 auth_fail_count = 0;
+                if (reauth_active) {
+                    if (s_login_skipped && reauth_tries < 4) {
+                        reauth_tries++;
+                        ESP_LOGW(TAG, "换会话未生效(探测 204 复用旧会话)，第 %d 次轮换 MAC 重试",
+                                 reauth_tries);
+                        cycle_sta_mac(&next_wifi_retry);
+                        continue;
+                    }
+                    ESP_LOGI(TAG, "新会话就绪：%s",
+                             s_login_skipped ? "多次轮换仍为旧会话(204)，暂按在线处理"
+                                             : "已完成 Portal POST 重新登录");
+                    reauth_active = false;
+                }
+                last_auth_tick = xTaskGetTickCount();
+                auth_timer_valid = true;
                 xEventGroupClearBits(s_wifi_events, NEED_LOGIN_BIT);
                 led_status_set(LedState::NORMAL);
                 ESP_LOGI(TAG, "[OK] 校园网已认证，手机可以上网");
@@ -678,8 +782,22 @@ static void relay_task(void *arg)
             continue;
         }
 
-        /* 已认证状态下定期探测：只有明确 3xx 重定向才算 Portal 会话过期 */
+        /* 已认证状态下：到期先强制重认证，否则定期探测会话是否过期 */
+        TickType_t auth_now = xTaskGetTickCount();
+        if (auth_timer_valid &&
+            (uint32_t)(auth_now - last_auth_tick) >= pdMS_TO_TICKS(CFG_FORCE_REAUTH_INTERVAL_MS)) {
+            uint32_t age_s = (uint32_t)(auth_now - last_auth_tick) / portTICK_PERIOD_MS / 1000;
+            ESP_LOGI(TAG, "定期强制重认证：当前会话已持续 %lu 秒，轮换 STA MAC 重新登录",
+                     (unsigned long)age_s);
+            auth_timer_valid = false;
+            reauth_active = true;
+            reauth_tries = 1;
+            cycle_sta_mac(&next_wifi_retry);
+            continue;
+        }
+
         vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
+        log_upstream_link();
         ProbeResult pr = probe_online();
         if (pr == ProbeResult::NEED_LOGIN) {
             ESP_LOGW(TAG, "检测到 Portal 会话失效(HTTP 重定向)，重新认证");
@@ -701,8 +819,6 @@ extern "C" void app_main(void)
     led_status_init();
     web_status_init();
     netmon::init();   /* 网速采集：依赖 STA netif，须在 wifi_init() 之后 */
-    /* 每日推送：NVS + SNTP + push_task（优先级 4，低于 relay 的 5） */
-    daily_push::init();
     /* Portal 登录里有多个 1KB 级 URL/页面缓冲，栈必须留足，否则溢出重启 */
     xTaskCreate(relay_task, "relay_task", 32768, NULL, 5, NULL);
 }

@@ -1,7 +1,7 @@
 #pragma once
 
 /*
- * 校园网中继 + 每日推送 —— 配置模板
+ * 校园网 Portal 中继 —— 配置模板
  * ============================================================
  * 使用方法：复制本文件为 portal_config.h，然后按实际情况填写。
  *
@@ -44,11 +44,6 @@ static const char *const CFG_CAMPUS_ACCOUNTS[CFG_ACCOUNT_COUNT] = {
 /* 上游 DHCP 未下发有效 DNS 时的兜底，Portal 探测和手机侧都依赖它 */
 #define CFG_DNS_FALLBACK        "114.114.114.114"
 
-/* ---------------- 每日推送 ---------------- */
-/* 注意：SendKey 不写在这里，运行时通过 Web 页 http://192.168.4.1/ 填入并存 NVS */
-
-#define CFG_PUSH_HOUR           8       /* 每天几点后推送 */
-#define CFG_NEWS_API_URL        "https://60s.mizhoubaobei.top/v2/60s?date=%04d-%02d-%02d"
-#define CFG_AI_API_URL          "https://60s.mizhoubaobei.top/v2/ai-news"
-#define CFG_IT_API_URL          "https://60s.mizhoubaobei.top/v2/it-news"
-#define CFG_NTP_SERVER          "ntp.aliyun.com"
+/* 定期强制重认证：会话老化可能出现限速/劣化，到期后轮换 STA MAC 并重新
+   走完整 Portal 登录。默认 12 小时；每次约断网 10~20 秒。 */
+#define CFG_FORCE_REAUTH_INTERVAL_MS  (12UL * 3600UL * 1000UL)

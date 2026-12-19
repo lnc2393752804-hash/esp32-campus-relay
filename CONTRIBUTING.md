@@ -4,7 +4,7 @@
 
 ## 提交前的安全检查（强制）
 
-本项目处理校园网账号与推送密钥，任何 PR 都必须通过：
+本项目处理校园网账号与热点凭证，任何 PR 都必须通过：
 
 1. **`portal_config.h` 绝不提交**。仓库中只有 `portal_config.example.h`。若你不小心提交了自己的账号密码，请立即修改密码并告知维护者删除该提交（Git 历史里的泄露无法通过新提交撤销）。
 2. **日志脱敏**：新增日志时，账号打印前须经 `mask_account()` 处理；手机号/敏感文本经 `mask_phone_in_text()`；热点密码一律显示为「已隐藏」。
@@ -33,8 +33,8 @@ pio run -e esp32s3_idf
 |---|---|
 | `main.cpp` | Portal 认证状态机。改动需保证 60 秒保活和断线重连逻辑不被破坏 |
 | `led_status.cpp` | LED 状态灯。低优先级任务，不要在此做阻塞操作 |
-| `web_status.cpp` / `web_config.cpp` | 共用单个 httpd 实例（80 端口），新增 URI 需同步调整 `max_uri_handlers` |
-| `daily_push.cpp` | 推送任务。涉及 HTTPS，注意堆内存峰值 |
+| `web_status.cpp` | 单个 httpd 实例（80 端口），新增 URI 需同步调整 `max_uri_handlers` |
+| `netmon.cpp` | 网速采样。事件回调运行在 tcpip 上下文，必须极简 |
 | `portal_config.example.h` | 新增配置项时同步补到模板，并保持占位符风格 |
 
 ## 提交 PR 的步骤

@@ -4,6 +4,7 @@
 
 #include "esp_log.h"
 #include "esp_event.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_netif_types.h"
 #include "freertos/FreeRTOS.h"
@@ -77,9 +78,10 @@ static void sample_task(void *arg)
 
         /* 每 15 秒打一次汇总，便于串口确认流量事件确实在工作 */
         if (tick_count % 15 == 0) {
-            ESP_LOGI(TAG, "累计 RX=%llu TX=%llu 字节 | 当前 ▼%u ▲%u B/s",
+            ESP_LOGI(TAG, "累计 RX=%llu TX=%llu 字节 | 当前 ▼%u ▲%u B/s | 空闲内存=%uKB",
                      (unsigned long long)cur_rx, (unsigned long long)cur_tx,
-                     (unsigned)rx_bps, (unsigned)tx_bps);
+                     (unsigned)rx_bps, (unsigned)tx_bps,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
         }
 
         prev_rx = cur_rx;
