@@ -22,6 +22,10 @@ $lines = New-Object System.Collections.Generic.List[string]
 
 try {
     $sp.Open()
+    # USB-serial bridges may still flush stale bytes after open; wait briefly
+    # and discard twice so the first captured line is complete.
+    Start-Sleep -Milliseconds 150
+    $sp.DiscardInBuffer()
     if ($Reset) {
         # Toggle RTS to pulse the reset button without closing the port,
         # so boot logs from t=0 are captured.
