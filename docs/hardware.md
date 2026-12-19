@@ -44,5 +44,5 @@ WS2812 编码用 IDF 内置 RMT 实现，无外部组件依赖。若灯不亮，
 ## 串口
 
 - 波特率 115200
-- Windows 端口形如 `COM9`，Linux/macOS 形如 `/dev/ttyUSB0` 或 `/dev/cu.usbserial-*`
-- PlatformIO 会自动检测端口；多板环境在 `platformio.ini` 里手动指定
+- Windows 端口形如 `COM10`，Linux/macOS 形如 `/dev/ttyUSB0` 或 `/dev/cu.usbserial-*`
+- PlatformIO 会自动检测端口；多板环境在 `platformio.ini` 里手动指定 `upload_port` / `monitor_port`

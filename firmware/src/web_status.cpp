@@ -7,13 +7,16 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <string>
 
 #include "esp_log.h"
 #include "esp_http_server.h"
 #include "esp_wifi.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_random.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -25,13 +28,20 @@
 
 static const char *TAG = "web_status";
 
-/* main.cpp 里的只读状态（仅供展示，不修改） */
+/* main.cpp 里的只读状态（仅供展示）与 relay 统计接口 */
 extern EventGroupHandle_t s_wifi_events;
 extern esp_netif_t *s_sta_netif;
 extern esp_netif_t *s_ap_netif;
+extern uint32_t relay_auth_age_s(void);
+extern uint32_t relay_force_reauth_count(void);
 
-#define STA_IP_BIT      BIT0
-#define NEED_LOGIN_BIT  BIT1
+#define STA_IP_BIT           BIT0
+#define NEED_LOGIN_BIT       BIT1
+#define MANUAL_RECONNECT_BIT BIT2
+
+/* 每次启动随机生成的重连令牌：防跨站伪造表单 POST（页面同源才能读到）。
+   仅保护状态变更接口 /reconnect，不用于读取状态页。 */
+static char s_web_token[9] = {0};
 
 static const char *HTML_HEAD =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -90,10 +100,13 @@ static const char *HTML_SPEED =
     "poll();setInterval(poll,2000);"
     "</script>";
 
-static const char *HTML_TAIL =
+static const char *HTML_TAIL_HEAD =
     "<card><form action='/reconnect' method='post'>"
-    "<button type='submit'>立即重连校园网</button></form>"
-    "<div class='tip'>点击后会断开并重连上游 Wi-Fi，约 10~20 秒后恢复</div>"
+    "<input type='hidden' name='token' value='";
+
+static const char *HTML_TAIL_BODY =
+    "'><button type='submit'>立即重连校园网</button></form>"
+    "<div class='tip'>点击后会轮换 STA MAC 并重新认证上游校园网，约 10~20 秒后恢复</div>"
     "</card></body></html>";
 
 bool web_status_host_allowed(httpd_req_t *req)
@@ -106,6 +119,50 @@ bool web_status_host_allowed(httpd_req_t *req)
     if (strncmp(host, "192.168.4.1", 11) == 0) {
         char next = host[11];
         return next == '\0' || next == ':';
+    }
+    return false;
+}
+
+static void format_auth_age(uint32_t sec, char *out, size_t out_len)
+{
+    if (sec == UINT32_MAX) {
+        snprintf(out, out_len, "—");
+    } else if (sec < 60) {
+        snprintf(out, out_len, "%lu 秒前", (unsigned long)sec);
+    } else if (sec < 3600) {
+        snprintf(out, out_len, "%lu 分 %lu 秒前",
+                 (unsigned long)(sec / 60), (unsigned long)(sec % 60));
+    } else {
+        snprintf(out, out_len, "%lu 小时 %lu 分前",
+                 (unsigned long)(sec / 3600), (unsigned long)((sec % 3600) / 60));
+    }
+}
+
+/* 读取并校验 /reconnect 表单体里的 token=xxxxxxxx（最多 128 字节） */
+static bool web_reconnect_token_ok(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len > 128) return false;
+
+    char body[160] = {0};
+    int total = 0;
+    while (total < (int)req->content_len) {
+        int r = httpd_req_recv(req, body + total, req->content_len - total);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return false;
+        total += r;
+    }
+    body[total] = '\0';
+
+    const char *p = body;
+    while (p && *p) {
+        if (strncmp(p, "token=", 6) == 0) {
+            const char *v = p + 6;
+            const char *e = strchr(v, '&');
+            size_t len = e ? (size_t)(e - v) : strlen(v);
+            return len == 8 && strncmp(v, s_web_token, 8) == 0;
+        }
+        p = strchr(p, '&');
+        if (p) p++;
     }
     return false;
 }
@@ -163,12 +220,42 @@ static esp_err_t handle_root(httpd_req_t *req)
              (int)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
     page += buf;
 
-    /* ===== 区块 1.5：实时网速折线图 ===== */
+    /* ===== 区块 2：上游链路质量 ===== */
+    wifi_ap_record_t ap = {};
+    bool has_ap = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK);
+    char rssi_txt[16] = "—", ch_txt[8] = "—", bssid_txt[20] = "—";
+    const char *bw_txt = "—";
+    if (has_ap) {
+        snprintf(rssi_txt, sizeof(rssi_txt), "%d", (int)ap.rssi);
+        snprintf(ch_txt, sizeof(ch_txt), "%u", (unsigned)ap.primary);
+        snprintf(bssid_txt, sizeof(bssid_txt), MACSTR, MAC2STR(ap.bssid));
+        bw_txt = (ap.bandwidth == WIFI_BW40) ? "HT40" : "HT20";
+    }
+    char age_txt[40];
+    format_auth_age(relay_auth_age_s(), age_txt, sizeof(age_txt));
+
+    snprintf(buf, sizeof(buf),
+             "<card><h3>上游链路</h3><table>"
+             "<tr><td>信号强度</td><td>%s%s</td></tr>"
+             "<tr><td>信道 / 带宽</td><td>%s / %s</td></tr>"
+             "<tr><td>BSSID</td><td>%s</td></tr>"
+             "<tr><td>最近认证</td><td>%s</td></tr>"
+             "<tr><td>强制重认证</td><td>%u 次（本次启动）</td></tr>"
+             "</table></card>",
+             rssi_txt, has_ap ? " dBm" : "", ch_txt, bw_txt, bssid_txt,
+             age_txt, (unsigned)relay_force_reauth_count());
+    page += buf;
+
+    /* ===== 区块 3：实时网速折线图 ===== */
     page += HTML_SPEED;
 
-    page += HTML_TAIL;
+    /* ===== 区块 4：立即重连（带每次启动随机令牌） ===== */
+    page += HTML_TAIL_HEAD;
+    page += s_web_token;
+    page += HTML_TAIL_BODY;
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t err = httpd_resp_send(req, page.c_str(), page.size());
     if (err != ESP_OK) ESP_LOGW(TAG, "发送页面失败: %s", esp_err_to_name(err));
     return ESP_OK;
@@ -202,6 +289,7 @@ static esp_err_t handle_speed(httpd_req_t *req)
     json += "]}";
 
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_send(req, json.c_str(), json.size());
     return ESP_OK;
 }
@@ -220,10 +308,18 @@ static esp_err_t handle_reconnect(httpd_req_t *req)
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden");
         return ESP_OK;
     }
-    ESP_LOGI(TAG, "Web 触发立即重连");
-    esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(1000));
-    esp_wifi_connect();
+    if (!web_reconnect_token_ok(req)) {
+        ESP_LOGW(TAG, "Web 重连请求缺少或携带错误的 token，已拒绝");
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Forbidden: invalid token");
+        return ESP_OK;
+    }
+    /* 不在 httpd 任务里断连/延时，只通知 relay_task 异步执行完整重认证 */
+    if (s_wifi_events) {
+        ESP_LOGI(TAG, "Web 触发立即重连（已校验令牌，交由 relay_task 执行换会话）");
+        xEventGroupSetBits(s_wifi_events, MANUAL_RECONNECT_BIT);
+    } else {
+        ESP_LOGW(TAG, "Web 触发重连失败：事件组尚未初始化");
+    }
 
     httpd_resp_set_status(req, "303 See Other");
     httpd_resp_set_hdr(req, "Location", "/");
@@ -233,6 +329,11 @@ static esp_err_t handle_reconnect(httpd_req_t *req)
 
 void web_status_init(void)
 {
+    /* 生成每次启动唯一的重连令牌（8 位十六进制） */
+    uint32_t rnd = esp_random();
+    if (rnd == 0) rnd = 0xA5C3F19Du;
+    snprintf(s_web_token, sizeof(s_web_token), "%08lx", (unsigned long)rnd);
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 80;
     config.max_uri_handlers = 6;  /* 实际 4 个 URI：/、/reconnect、/api/speed、/favicon.ico */

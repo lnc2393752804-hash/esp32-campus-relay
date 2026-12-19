@@ -24,7 +24,9 @@
 - Station 连接 2.4GHz 开放校园网，模拟 WISPr/AILK Portal 登录：探测 302 → 取 `<NextURL>` → 跟随到 HTTPS 登录页解析表单 → 携带 Cookie POST → 再次探测确认 204。
 - SoftAP 供手机连接，AP 侧开启 **NAPT + DNS 转发**；上游 DHCP 未下发有效 DNS 时自动回退 `114.114.114.114`。
 - 三态探测（已认证 / 需认证 / 网络故障）：网络故障保持连接不误判；仅 Portal 明确拒绝连续 3 次才重连刷新会话。
+- 账号策略：默认固定优先使用配置列表首位账号；仅在 Portal 明确认证失败时按列表顺序回退（`系统正忙` 等瞬时拒绝也会触发后备，避免断网）。
 - **定期强制重认证**：默认每 12 小时（`CFG_FORCE_REAUTH_INTERVAL_MS`）轮换一次 STA MAC 并重新走完整 Portal POST 登录，避免长期复用同一会话出现限速/劣化；若换 MAC 后探测仍返回 204（命中旧会话）会自动再轮换，最多 4 次。MAC 轮换序号存 NVS，重启后连续递增。
+- **异步立即重连**：Web 页「立即重连校园网」只置位事件位，由 `relay_task` 完成断开 → 换 MAC → 重新登录，全程不阻塞 HTTP 服务；掉线事件会立即唤醒在线等待，不再等满 60 秒保活周期。
 
 ### 2. 板载 RGB 状态灯（WS2812/SK6812，GPIO48）
 
@@ -38,10 +40,11 @@
 
 手机连上热点后访问 `http://192.168.4.1/`：
 
-- 中继状态、STA IP、已连手机数、认证状态、运行时长、空闲内存
+- 运行状态：中继状态、STA IP、已连手机数、认证状态、运行时长、空闲内存
+- 上游链路卡片：信号强度（RSSI）、信道/带宽、BSSID、最近一次认证时间、本次启动强制重认证次数
 - 实时网速：当前上下行速率 + 最近 60 秒折线图，每 2 秒自动刷新
-- 「立即重连校园网」按钮
-- 仅接受 AP 网关 Host（`192.168.4.1`）访问，`/api/speed` 同样限制
+- 「立即重连校园网」按钮：表单携带每次启动随机生成的 8 位十六进制 token，校验通过才接受，其他设备/恶意网页无法伪造 POST；校验失败返回 403
+- 仅接受 AP 网关 Host（`192.168.4.1`）访问，`/api/speed` 同样限制；页面与 JSON 均带 `Cache-Control: no-store`
 
 ### 4. 实时网速监控
 - 基于 ESP-IDF 原生 `IP_EVENT_TX_RX` 统计 STA 网卡收发字节，独立任务每秒采样，不 hook lwIP 内部函数。
@@ -82,6 +85,18 @@ pio device monitor -b 115200
 - 首次烧录烧完整固件；之后仅改代码可只刷 app 分区（保留 NVS）：
   `python -m esptool --port <PORT> --baud 460800 write-flash 0x10000 .pio/build/esp32s3_idf/firmware.bin`
 - 串口看到 `[OK] 校园网已认证，手机可以上网` 后，手机连热点、访问 `http://192.168.4.1/` 即可。
+- 常用验证脚本（仓库根目录执行）：
+
+```powershell
+# 抓 45 秒串口并硬复位，只看关键日志
+powershell -ExecutionPolicy Bypass -File scripts/capture_serial.ps1 -Port COM10 -Reset -Seconds 45 -OutFile serial_boot.log -Filter 'campus_relay|web_status|netmon'
+
+# 只刷 app 分区（保留 NVS / MAC 轮换序号），需先 pio run
+powershell -ExecutionPolicy Bypass -File scripts/flash_app.ps1 -Port COM10
+```
+
+- 推送到 `main` 或提交 PR 时，GitHub Actions（`.github/workflows/build.yml`）会自动用模板配置构建固件。
+- 开源方案评估（为何不引入 ESPAsyncWebServer / WiFiManager 等）见 [`docs/opensource-evaluation.md`](docs/opensource-evaluation.md)。
 
 ---
 
@@ -102,12 +117,17 @@ pio device monitor -b 115200
 
 ```
 esp32-campus-relay/
+├── .github/
+│   └── workflows/build.yml          # CI：PlatformIO 自动构建
+├── scripts/
+│   ├── capture_serial.ps1           # 串口抓取/复位/过滤
+│   └── flash_app.ps1                # 只刷 app 分区（保留 NVS）
 ├── firmware/
 │   ├── src/
 │   │   ├── main.cpp                 # Portal 状态机 + NAPT + MAC 轮换/定期重认证
 │   │   ├── portal_config.example.h  # 配置模板（提交）
 │   │   ├── led_status.cpp/.h        # WS2812 状态灯（RMT）
-│   │   ├── web_status.cpp/.h        # Web 状态页 + /api/speed
+│   │   ├── web_status.cpp/.h        # Web 状态页 + /api/speed + 令牌重连
 │   │   └── netmon.cpp/.h            # 网速采样
 │   ├── partitions.csv
 │   ├── platformio.ini
@@ -115,7 +135,8 @@ esp32-campus-relay/
 │   └── CMakeLists.txt
 ├── docs/
 │   ├── portal-adaptation.md
-│   └── hardware.md
+│   ├── hardware.md
+│   └── opensource-evaluation.md
 ├── LICENSE
 └── README.md
 ```
@@ -128,7 +149,13 @@ esp32-campus-relay/
 A: 看灯色：橙闪=重连/认证中；红闪=认证失败或 DNS 不可达；绿常亮=在线。串口会打印 `[Portal]` 探测状态码与错误原因。
 
 **Q: 为什么还要定期重认证？**
-A: 长期复用同一 Portal 会话可能被上游限速/劣化，表现为网速从数百 KB/s 掉到几十 KB/s。定期轮换 MAC 重新 POST 登录可恢复；日志会打印 `定期强制重认证` 与 `新会话就绪`。
+A: 长期复用同一 Portal 会话可能被上游限速/劣化，表现为网速从数百 KB/s 掉到几十 KB/s。定期轮换 MAC 重新 POST 登录可恢复；日志会打印 `定期强制重认证` 与 `新会话就绪`。也可在状态页点「立即重连校园网」手动触发同样流程（约断网 10~20 秒）。
+
+**Q: 日志出现 `服务器返回: 系统正忙，请稍候重试`？**
+A: 这是校园网 Portal 侧的瞬时拒绝，不是固件错误；固件会自动尝试后续账号或在下个周期重试。若长期只允许使用首个账号，可在 `portal_config.h` 把 `CFG_ACCOUNT_COUNT` 改为 1。
+
+**Q: 点「立即重连校园网」返回 403？**
+A: 令牌随设备每次启动重新生成，请刷新 `http://192.168.4.1/` 后再点按钮；直接 POST 或跨站伪造请求会被拒绝。
 
 **Q: 实时网速一直为 0 或 `--`？**
 A: 无手机流量时本就为 0；若一直无数据，检查串口是否有 `netmon: 网速采集就绪`，并确认手机确实经 ESP32 上网。

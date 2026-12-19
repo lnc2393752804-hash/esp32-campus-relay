@@ -38,8 +38,10 @@
 
 static const char *TAG = "campus_relay";
 
-#define STA_IP_BIT      BIT0
-#define NEED_LOGIN_BIT  BIT1
+#define STA_IP_BIT           BIT0
+#define NEED_LOGIN_BIT       BIT1
+#define MANUAL_RECONNECT_BIT BIT2  /* Web 页请求立即重连：由 relay_task 执行，不阻塞 httpd */
+#define STA_DOWN_BIT         BIT3  /* STA 已断开：唤醒在线等待，尽快发起重连 */
 
 /* 供 web_status.cpp 只读展示（本文件仍只在这里写） */
 EventGroupHandle_t s_wifi_events;
@@ -49,6 +51,24 @@ static bool s_network_down = false;
 /* 最近一次 portal_login_once 是否因探测 204 直接放行（说明复用了已有会话，
    没有真正 POST 登录）；定期重认证时据此判断是否需要再换 MAC 重试 */
 static bool s_login_skipped = false;
+
+/* 认证计时与重认证计数：仅 relay_task 写，Web 任务只读（32 位对齐读写原子） */
+static TickType_t s_last_auth_tick = 0;
+static bool s_auth_timer_valid = false;
+static uint32_t s_force_reauth_count = 0;
+
+/* 最近一次认证距现在多少秒；尚未认证/正在重认证返回 UINT32_MAX */
+uint32_t relay_auth_age_s(void)
+{
+    if (!s_auth_timer_valid) return UINT32_MAX;
+    return (uint32_t)((xTaskGetTickCount() - s_last_auth_tick) *
+                      portTICK_PERIOD_MS / 1000);
+}
+
+uint32_t relay_force_reauth_count(void)
+{
+    return s_force_reauth_count;
+}
 
 /* HTTP 响应缓冲区放在静态区，避免大数组压爆任务栈 */
 static char s_page[16384];
@@ -555,18 +575,21 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        ESP_LOGI(TAG, "STA 启动，开始连接 %s", CFG_STA_SSID);
-        esp_wifi_connect();
+        /* 统一由 relay_task 发起 esp_wifi_connect()，避免两处同时连接产生
+           "sta is connecting, return error" 噪音 */
+        ESP_LOGI(TAG, "STA 启动，等待 relay_task 连接 %s", CFG_STA_SSID);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *e = (wifi_event_sta_disconnected_t *)data;
         ESP_LOGW(TAG, "STA 断开 (reason=%d)，等待重连", e ? e->reason : -1);
         xEventGroupClearBits(s_wifi_events, STA_IP_BIT | NEED_LOGIN_BIT);
+        xEventGroupSetBits(s_wifi_events, STA_DOWN_BIT);
         led_status_set(LedState::RECONNECTING);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "STA 拿到 IP: " IPSTR, IP2STR(&e->ip_info.ip));
         s_network_down = false;
         apply_upstream_network();
+        xEventGroupClearBits(s_wifi_events, STA_DOWN_BIT);
         xEventGroupSetBits(s_wifi_events, STA_IP_BIT | NEED_LOGIN_BIT);
         led_status_set(LedState::RECONNECTING);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_AP_STACONNECTED) {
@@ -631,8 +654,10 @@ static void log_upstream_link(void)
 {
     wifi_ap_record_t ap;
     if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        ESP_LOGI(TAG, "上游链路 RSSI=%d dBm 信道=%u 带宽=%d BSSID=" MACSTR,
-                 ap.rssi, ap.primary, (int)ap.bandwidth, MAC2STR(ap.bssid));
+        ESP_LOGI(TAG, "上游链路 RSSI=%d dBm 信道=%u 带宽=%s BSSID=" MACSTR,
+                 ap.rssi, ap.primary,
+                 ap.bandwidth == WIFI_BW40 ? "HT40" : "HT20",
+                 MAC2STR(ap.bssid));
     }
 }
 
@@ -708,22 +733,34 @@ static void relay_task(void *arg)
 {
     TickType_t next_wifi_retry = 0;
     int auth_fail_count = 0;
-    TickType_t last_auth_tick = 0;
-    bool auth_timer_valid = false;
     /* 启动首次和定期重认证都要求拿到真正的新会话；若探测 204 复用旧会话则再换 MAC */
     bool reauth_active = true;
     int reauth_tries = 1;
+    TickType_t last_probe_tick = 0;
 
     while (1) {
         EventBits_t bits = xEventGroupGetBits(s_wifi_events);
+        TickType_t now = xTaskGetTickCount();
+
+        /* Web「立即重连」：httpd 只置位事件，这里完成换 MAC + 完整重新登录 */
+        if (bits & MANUAL_RECONNECT_BIT) {
+            xEventGroupClearBits(s_wifi_events, MANUAL_RECONNECT_BIT);
+            ESP_LOGI(TAG, "Web 请求立即重连：轮换 STA MAC 并重新完成 Portal 登录");
+            auth_fail_count = 0;
+            s_force_reauth_count++;
+            s_auth_timer_valid = false;
+            reauth_active = true;
+            reauth_tries = 1;
+            cycle_sta_mac(&next_wifi_retry);
+            continue;
+        }
 
         if (!(bits & STA_IP_BIT)) {
-            TickType_t now = xTaskGetTickCount();
             if (now >= next_wifi_retry) {
                 esp_wifi_connect();
                 next_wifi_retry = now + pdMS_TO_TICKS(CFG_WIFI_RETRY_MS);
             }
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            vTaskDelay(pdMS_TO_TICKS(200));
             continue;
         }
         next_wifi_retry = 0;
@@ -745,12 +782,12 @@ static void relay_task(void *arg)
                                              : "已完成 Portal POST 重新登录");
                     reauth_active = false;
                 }
-                last_auth_tick = xTaskGetTickCount();
-                auth_timer_valid = true;
+                s_last_auth_tick = xTaskGetTickCount();
+                s_auth_timer_valid = true;
+                last_probe_tick = s_last_auth_tick;
                 xEventGroupClearBits(s_wifi_events, NEED_LOGIN_BIT);
                 led_status_set(LedState::NORMAL);
                 ESP_LOGI(TAG, "[OK] 校园网已认证，手机可以上网");
-                vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
                 continue;
             }
 
@@ -760,7 +797,11 @@ static void relay_task(void *arg)
              */
             if (s_network_down) {
                 ESP_LOGW(TAG, "网络/DNS 不可达，保持 Wi-Fi 连接，等待下个探测周期");
-                vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
+                last_probe_tick = xTaskGetTickCount();
+                xEventGroupWaitBits(s_wifi_events,
+                                    MANUAL_RECONNECT_BIT | STA_DOWN_BIT,
+                                    pdFALSE, pdFALSE,
+                                    pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
                 continue;
             }
 
@@ -773,6 +814,7 @@ static void relay_task(void *arg)
                 esp_wifi_disconnect();
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 esp_wifi_connect();
+                next_wifi_retry = xTaskGetTickCount() + pdMS_TO_TICKS(CFG_WIFI_RETRY_MS);
                 vTaskDelay(pdMS_TO_TICKS(CFG_WIFI_RETRY_MS));
             } else {
                 ESP_LOGW(TAG, "Portal 认证失败(%d/%d)，暂不断网，稍后重试",
@@ -782,21 +824,41 @@ static void relay_task(void *arg)
             continue;
         }
 
-        /* 已认证状态下：到期先强制重认证，否则定期探测会话是否过期 */
-        TickType_t auth_now = xTaskGetTickCount();
-        if (auth_timer_valid &&
-            (uint32_t)(auth_now - last_auth_tick) >= pdMS_TO_TICKS(CFG_FORCE_REAUTH_INTERVAL_MS)) {
-            uint32_t age_s = (uint32_t)(auth_now - last_auth_tick) / portTICK_PERIOD_MS / 1000;
+        /* 已认证状态下：到期先强制重认证 */
+        now = xTaskGetTickCount();
+        if (s_auth_timer_valid &&
+            (uint32_t)(now - s_last_auth_tick) >= pdMS_TO_TICKS(CFG_FORCE_REAUTH_INTERVAL_MS)) {
+            uint32_t age_s = (uint32_t)(now - s_last_auth_tick) / portTICK_PERIOD_MS / 1000;
             ESP_LOGI(TAG, "定期强制重认证：当前会话已持续 %lu 秒，轮换 STA MAC 重新登录",
                      (unsigned long)age_s);
-            auth_timer_valid = false;
+            s_force_reauth_count++;
+            s_auth_timer_valid = false;
             reauth_active = true;
             reauth_tries = 1;
             cycle_sta_mac(&next_wifi_retry);
             continue;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(CFG_RELOGIN_INTERVAL_MS));
+        /* 在线保活：等到下次探测到期；期间可被手动重连、会话失效或掉线唤醒 */
+        now = xTaskGetTickCount();
+        uint32_t since_probe_ms = (uint32_t)(now - last_probe_tick) * portTICK_PERIOD_MS;
+        uint32_t wait_ms = since_probe_ms >= CFG_RELOGIN_INTERVAL_MS
+                               ? 0 : CFG_RELOGIN_INTERVAL_MS - since_probe_ms;
+        if (s_auth_timer_valid) {
+            uint32_t since_auth_ms = (uint32_t)(now - s_last_auth_tick) * portTICK_PERIOD_MS;
+            uint32_t until_force = since_auth_ms >= CFG_FORCE_REAUTH_INTERVAL_MS
+                                       ? 0 : CFG_FORCE_REAUTH_INTERVAL_MS - since_auth_ms;
+            if (until_force < wait_ms) wait_ms = until_force;
+        }
+        if (wait_ms > 0) {
+            EventBits_t w = xEventGroupWaitBits(
+                s_wifi_events,
+                MANUAL_RECONNECT_BIT | NEED_LOGIN_BIT | STA_DOWN_BIT,
+                pdFALSE, pdFALSE, pdMS_TO_TICKS(wait_ms));
+            if (w & (MANUAL_RECONNECT_BIT | NEED_LOGIN_BIT | STA_DOWN_BIT)) continue;
+        }
+
+        last_probe_tick = xTaskGetTickCount();
         log_upstream_link();
         ProbeResult pr = probe_online();
         if (pr == ProbeResult::NEED_LOGIN) {

@@ -31,7 +31,11 @@ Arduino-ESP32 预编译的 lwIP 未打开 `IP_NAPT`，`ip_napt_enable` 只有声
 | token 解析成 `1` | 旧抓包的 `portalLogin` 隐藏字段在当前页面不存在，匹配到了别的 `value="1"` | 以**当前登录页 HTML**为准，不要信旧抓包；必要时临时把 `s_page` 打到串口 |
 | 登录 POST 200 但仍被弹回登录页 | 服务端拒绝（密码错、账号未开户、缺字段） | 提取响应里的 `alert("...")`，直接打印服务器原因 |
 | 一直重复登录 | 认证成功后没有保活 | 60 秒探测一次，失效再走完整登录 |
-| Wi-Fi 没断但上不了网，且不自动重连 | 只监听 `WIFI_EVENT_STA_DISCONNECTED`；DNS 失败时 STA 仍关联，永远不触发重连 | 探测返回 0 且无 Location 时标记 `s_network_down`；任何认证/网络失败都直接 `esp_wifi_disconnect()` + `esp_wifi_connect()` 刷新 DHCP/DNS，**不做循环重试** |
+| 认证成功后偶发 `服务器返回: 系统正忙，请稍候重试` | Portal 侧瞬时拒绝，不是固件/账号问题 | 三态探测区分网络故障；明确失败连续 3 次才重连；账号列表可配置回退，固定单账号时把 `CFG_ACCOUNT_COUNT` 设为 1 |
+| 长期同一会话后网速掉到几十 KB/s | 复用旧 Portal 会话被限速/劣化 | 首次上电及每 12 小时轮换 STA MAC 强制完整 POST 登录；换后仍 204 会自动再换（最多 4 次）；Web 页可手动触发 |
+| 启动日志出现 `sta is connecting, return error` | `STA_START` 回调和 `relay_task` 都调用 `esp_wifi_connect()` | 连接统一由 `relay_task` 发起，事件回调只记日志/置位 |
+| 掉线后要等近 60 秒才重连 | 在线保活用 `vTaskDelay(60s)` 阻塞，无法响应断线事件 | 在线等待改用事件组 `xEventGroupWaitBits`，`STA_DOWN` / `MANUAL_RECONNECT` / `NEED_LOGIN` 立即唤醒 |
+| 想验证 Web 页面重连但电脑跨网段访问不到 `192.168.4.1` | 状态页只监听 AP 侧，且校网可能开启客户端隔离 | 用已连接 CTV 的手机浏览器访问；或参考本轮做法：临时固件直接从设备置位 `MANUAL_RECONNECT_BIT` 验证 relay 侧链路（本仓库不保留测试代码） |
 
 ## 5. 适配新学校的 Portal
 
@@ -56,11 +60,29 @@ CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD=100000 pio run -e esp32s3_idf -t upload
 
 ```
 热点已开启: ...
+STA 启动，等待 relay_task 连接 ...
 STA 拿到 IP: ...
 AP 侧 NAPT: ESP_OK
 [Portal] 尝试账号 ...
+[Portal] 登录 POST -> HTTP 200
+[Portal] 账号 ... 认证成功
+新会话就绪：已完成 Portal POST 重新登录
 [OK] 校园网已认证，手机可以上网
+手机已连接热点 ...
+netmon: 累计 RX=... TX=... 字节 | 当前 ... | 空闲内存=...KB
 ```
+
+仓库根目录提供两个脚本简化回归：
+
+```powershell
+# 抓串口 + RTS 硬复位，只看关键日志
+powershell -ExecutionPolicy Bypass -File scripts/capture_serial.ps1 -Port COM10 -Reset -Seconds 45 -OutFile serial_boot.log -Filter 'campus_relay|web_status|netmon'
+
+# 只刷 app 分区 0x10000（保留 NVS 中的 MAC 轮换序号）
+powershell -ExecutionPolicy Bypass -File scripts/flash_app.ps1 -Port COM10
+```
+
+验证「定期强制重认证」时，可临时把 `CFG_FORCE_REAUTH_INTERVAL_MS` 改成 45000（45 秒）编译烧录，日志应出现：`定期强制重认证` → `STA 断开` → `STA MAC -> ...` → 新 IP → `登录 POST -> HTTP 200` → `账号 ... 认证成功`，全程断网约 10~15 秒；验证后改回 12 小时并重烧。Web 页 `/reconnect` 使用同一套轮换/重认证逻辑，只是由 `MANUAL_RECONNECT_BIT` 触发。
 
 若出现 `[Portal] 服务器返回: ...未开户/密码错误`，那是账号问题，不是固件问题。换账号只需改 `portal_config.h` 后重新编译烧录。
 
